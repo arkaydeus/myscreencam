@@ -366,9 +366,51 @@ struct LayoutTests {
             WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: canvas)
                 == CGRect(x: 960, y: 270, width: 384, height: 384))
         #expect(
-            WebcamLayout.cropRect(for: .square, cameraSize: camera) == CGRect(x: 280, y: 0, width: 720, height: 720))
+            WebcamLayout.cropRect(for: settings, cameraSize: camera) == CGRect(x: 280, y: 0, width: 720, height: 720))
         settings.cornerRadius = 0.5
         #expect(WebcamLayout.cornerRadius(for: settings, frame: CGRect(x: 0, y: 0, width: 384, height: 216)) == 108)
+    }
+
+    private func close(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 1e-6 && abs(a.minY - b.minY) < 1e-6 && abs(a.width - b.width) < 1e-6
+            && abs(a.height - b.height) < 1e-6
+    }
+
+    /// (aspect, overlay height for a 384-wide overlay, crop of a 1280×720 camera) without correction.
+    @Test(arguments: [
+        (WebcamSettings.Aspect.wide, 216.0, CGRect(x: 0, y: 0, width: 1280, height: 720)),
+        (.standard, 288, CGRect(x: 160, y: 0, width: 960, height: 720)),
+        (.square, 384, CGRect(x: 280, y: 0, width: 720, height: 720)),
+        (.portrait, 512, CGRect(x: 370, y: 0, width: 540, height: 720)),
+    ])
+    func webcamAspects(aspect: WebcamSettings.Aspect, height: Double, crop: CGRect) {
+        let settings = WebcamSettings(origin: NormPoint(x: 0, y: 0), width: 0.2, aspect: aspect)
+        let camera = CGSize(width: 1280, height: 720)
+        let frame = WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: CGSize(width: 1920, height: 1080))
+        #expect(abs(frame.height - height) < 1e-9)
+        #expect(close(WebcamLayout.cropRect(for: settings, cameraSize: camera), crop))
+    }
+
+    /// A 4:3 picture stretched wide to fill a 1280×720 file: correcting the source aspect gives the overlay the
+    /// picture's shape, and crops are taken in the corrected space but returned in camera pixels.
+    @Test(arguments: [
+        (WebcamSettings.Aspect.wide, 288.0, CGRect(x: 0, y: 0, width: 1280, height: 720)),
+        (.standard, 288, CGRect(x: 0, y: 0, width: 1280, height: 720)),
+        (.square, 384, CGRect(x: 160, y: 0, width: 960, height: 720)),
+        (.portrait, 512, CGRect(x: 280, y: 0, width: 720, height: 720)),
+    ])
+    func webcamSourceAspectCorrection(aspect: WebcamSettings.Aspect, height: Double, crop: CGRect) {
+        let settings = WebcamSettings(
+            origin: NormPoint(x: 0, y: 0), width: 0.2, aspect: aspect, sourceAspect: 4.0 / 3.0)
+        let camera = CGSize(width: 1280, height: 720)
+        let display = WebcamLayout.displaySize(cameraSize: camera, sourceAspect: 4.0 / 3.0)
+        #expect(display == CGSize(width: 960, height: 720))
+        let frame = WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: CGSize(width: 1920, height: 1080))
+        #expect(abs(frame.height - height) < 1e-9)
+        #expect(close(WebcamLayout.cropRect(for: settings, cameraSize: camera), crop))
+        // Drawn into the overlay, the crop's horizontal scale is 3/4 of its vertical one: the stretch is undone.
+        let c = WebcamLayout.cropRect(for: settings, cameraSize: camera)
+        #expect(abs((frame.width / c.width) / (frame.height / c.height) - 0.75) < 1e-9)
     }
 
     @Test func blurRect() {

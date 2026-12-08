@@ -267,6 +267,43 @@ struct FrameRendererTests {
         #expect(close(mirrored.pixel(340, 260), (0, 0, 255)))
     }
 
+    /// A 4:3 picture stretched to fill a 160×90 file, in columns (Core Image x): white 0…20, blue 20…35, red 35…80,
+    /// green 80…125, blue 125…140, white 140…160. Its true 4:3 square crop is 20…140, blue edge to blue edge.
+    private let stretchedCamera: CIImage = {
+        let bands: [(Double, Double, CIColor)] = [
+            (0, 20, .white), (20, 35, CIColor(red: 0, green: 0, blue: 1)), (35, 80, CIColor(red: 1, green: 0, blue: 0)),
+            (80, 125, CIColor(red: 0, green: 1, blue: 0)), (125, 140, CIColor(red: 0, green: 0, blue: 1)),
+            (140, 160, .white),
+        ]
+        return bands.reduce(CIImage.empty()) { image, band in
+            CIImage(color: band.2).cropped(to: CGRect(x: band.0, y: 0, width: band.1 - band.0, height: 90))
+                .composited(over: image)
+        }
+    }()
+
+    @Test func sourceAspectCorrectionReshapesTheCameraBeforeTheAspectCrop() async throws {
+        var edit = try await TestMedia.plainEdit()
+        // Overlay at x 320…480, y 180… on the 640×360 canvas.
+        edit.webcam = WebcamSettings(
+            enabled: true, origin: NormPoint(x: 0.5, y: 0.5), width: 0.25, aspect: .square, cornerRadius: 0,
+            shadow: false)
+        let stretched = try await render(edit, webcam: stretchedCamera)
+        #expect(close(stretched.pixel(330, 260), (255, 0, 0)))  // a centred square of the stretched image
+        #expect(close(stretched.pixel(470, 260), (0, 255, 0)))
+
+        edit.webcam.sourceAspect = 4.0 / 3.0
+        let corrected = try await render(edit, webcam: stretchedCamera)
+        #expect(close(corrected.pixel(330, 260), (0, 0, 255)))  // the true square: blue to blue
+        #expect(close(corrected.pixel(370, 260), (255, 0, 0)))
+        #expect(close(corrected.pixel(470, 260), (0, 0, 255)))
+
+        // Full: the overlay takes the picture's 4:3 shape (160×120) instead of the file's 16:9 (160×90).
+        edit.webcam.aspect = .wide
+        #expect(close(try await render(edit, webcam: stretchedCamera).pixel(360, 290), (255, 0, 0)))
+        edit.webcam.sourceAspect = nil
+        #expect(close(try await render(edit, webcam: stretchedCamera).pixel(360, 290), (128, 128, 128), tolerance: 20))
+    }
+
     @Test func maskChokeAndFeatherKeepSoftEdgesInsideTheForeground() async throws {
         let camera = try bufferedCamera()
         var edit = try await webcamEdit()

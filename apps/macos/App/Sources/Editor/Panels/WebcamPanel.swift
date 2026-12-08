@@ -5,6 +5,18 @@ struct WebcamPanel: View {
     let model: EditorModel
 
     private static let sizes: [(String, Double)] = [("S", 0.15), ("M", 0.2), ("L", 0.3)]
+    /// Camera-aspect corrections offered by name; anything else is Custom.
+    private static let cameraAspects: [(String, Double)] = [("16:9", 16.0 / 9.0), ("4:3", 4.0 / 3.0)]
+
+    /// The camera-aspect picker's choice: as recorded, a named ratio, or custom (shows the slider).
+    private enum CameraAspect: Hashable {
+        case recorded
+        case ratio(Double)
+        case custom
+    }
+
+    /// Custom was picked, so the slider stays visible even when its value matches a named ratio.
+    @State private var customCameraAspect = false
 
     private enum Shape: String, CaseIterable, Identifiable {
         case square, rounded, circle
@@ -88,11 +100,36 @@ struct WebcamPanel: View {
                     .help(
                         model.edit.webcam.background.isCutout
                             ? "A cut-out has no frame, so its shape doesn't apply" : "")
-                    Picker("Aspect", selection: model.binding(\.webcam.aspect, "Webcam Aspect")) {
-                        Text("Wide").tag(WebcamSettings.Aspect.wide)
-                        Text("Square").tag(WebcamSettings.Aspect.square)
+                    Picker("Aspect", selection: aspect) {
+                        Text("Full").tag(WebcamSettings.Aspect.wide)
+                        Text("4:3").tag(WebcamSettings.Aspect.standard)
+                        Text("1:1").tag(WebcamSettings.Aspect.square)
+                        Text("3:4").tag(WebcamSettings.Aspect.portrait)
                     }
                     .pickerStyle(.segmented)
+                    .help("Show the whole camera image, or crop it to 4:3, square or portrait")
+                }
+
+                Section("Camera image") {
+                    Picker("Camera aspect", selection: cameraAspect) {
+                        Text("Auto").tag(CameraAspect.recorded)
+                        ForEach(Self.cameraAspects, id: \.1) { name, ratio in
+                            Text(name).tag(CameraAspect.ratio(ratio))
+                        }
+                        Text("Custom").tag(CameraAspect.custom)
+                    }
+                    .pickerStyle(.segmented)
+                    if cameraAspect.wrappedValue == .custom {
+                        ValueSlider(
+                            title: "Ratio", value: customRatio, range: EditLimits.webcamSourceAspect, step: 0.01,
+                            format: { String(format: "%.2f : 1", $0) }, model: model)
+                    }
+                    Text(
+                        "If faces look too wide or too narrow, pick the shape the camera really has. Auto shows the "
+                            + "image as recorded."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
 
                 Section("Sync") {
@@ -115,6 +152,51 @@ struct WebcamPanel: View {
     }
 
     private var percent: (Double) -> String { { String(format: "%.0f%%", $0 * 100) } }
+
+    /// Changing the overlay's aspect keeps its centre.
+    private var aspect: Binding<WebcamSettings.Aspect> {
+        Binding(
+            get: { model.edit.webcam.aspect },
+            set: { value in model.reshapeWebcam("Webcam Aspect") { $0.aspect = value } })
+    }
+
+    /// The recorded camera's width ÷ height.
+    private var recordedCameraAspect: Double {
+        let size = model.cameraSize
+        return size.height > 0 ? size.width / size.height : 16.0 / 9.0
+    }
+
+    private var cameraAspect: Binding<CameraAspect> {
+        Binding(
+            get: {
+                guard let value = model.edit.webcam.sourceAspect else {
+                    return customCameraAspect ? .custom : .recorded
+                }
+                if !customCameraAspect, let named = Self.cameraAspects.first(where: { abs($0.1 - value) < 0.001 }) {
+                    return .ratio(named.1)
+                }
+                return .custom
+            },
+            set: { choice in
+                customCameraAspect = choice == .custom
+                let value: Double?
+                switch choice {
+                case .recorded: value = nil
+                case .ratio(let ratio): value = ratio
+                case .custom: value = model.edit.webcam.sourceAspect ?? recordedCameraAspect
+                }
+                guard value != model.edit.webcam.sourceAspect else { return }
+                model.reshapeWebcam("Camera Aspect") { $0.sourceAspect = value }
+            })
+    }
+
+    private var customRatio: Binding<Double> {
+        Binding(
+            get: { model.edit.webcam.sourceAspect ?? recordedCameraAspect },
+            set: { value in
+                model.reshapeWebcam("Camera Aspect", coalesce: "webcam.sourceAspect") { $0.sourceAspect = value }
+            })
+    }
 
     private var sizePreset: Binding<Double?> {
         Binding(

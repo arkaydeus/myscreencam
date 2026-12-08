@@ -131,6 +131,20 @@ struct EncoderSettingsTests {
         #expect(compression[AVVideoExpectedSourceFrameRateKey] as? Int == 60)
     }
 
+    @Test func cameraFramesFillWithoutStretching() throws {
+        // AVAssetWriterInput's default scaling stretches frames of another shape to fit; camera frames can differ.
+        for codec in VideoCodec.allCases {
+            let camera = EncoderSettings.video(codec: codec, width: 1280, height: 720, frameRate: 30, isCamera: true)
+            #expect(camera[AVVideoScalingModeKey] as? String == AVVideoScalingModeResizeAspectFill)
+            let url = FileManager.default.temporaryDirectory.appending(path: "settings-\(UUID().uuidString).mov")
+            let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+            let validated = EncoderSettings.validated(camera, for: writer)
+            #expect(writer.canApply(outputSettings: validated, forMediaType: .video))
+            let screen = EncoderSettings.video(codec: codec, width: 1280, height: 720, frameRate: 30, isCamera: false)
+            #expect(screen[AVVideoScalingModeKey] == nil)
+        }
+    }
+
     @Test func aacIsMonoOrStereo48k() {
         #expect(EncoderSettings.aac(sourceChannels: 1)[AVNumberOfChannelsKey] as? Int == 1)
         #expect(EncoderSettings.aac(sourceChannels: 2)[AVNumberOfChannelsKey] as? Int == 2)

@@ -9,6 +9,8 @@ public enum EditLimits {
     public static let webcamWidth: ClosedRange<Double> = 0.05...0.5
     /// Webcam corner radius as a fraction of the overlay's shorter side.
     public static let webcamCornerRadius: ClosedRange<Double> = 0...0.5
+    /// Webcam source aspect correction (width ÷ height the camera image is shown at).
+    public static let webcamSourceAspect: ClosedRange<Double> = 0.4...2.5
     /// Webcam manual sync nudge in seconds.
     public static let webcamSyncOffset: ClosedRange<Double> = -5...5
     /// Webcam background blur strength.
@@ -44,8 +46,9 @@ extension EditConfig {
     /// - Zoom: defaults and keyframes clamped (scale ``EditLimits/zoomScale``, durations ≥ 0, time 0…duration,
     ///   targets 0…1); keyframes sorted by time.
     /// - Webcam: origin 0…1, width ``EditLimits/webcamWidth``, corner radius ``EditLimits/webcamCornerRadius``,
-    ///   sync offset ``EditLimits/webcamSyncOffset``, background blur ``EditLimits/webcamBackgroundBlur`` and edge
-    ///   softness ``EditLimits/webcamEdgeSoftness``.
+    ///   source aspect ``EditLimits/webcamSourceAspect`` (nil when not finite), sync offset
+    ///   ``EditLimits/webcamSyncOffset``, background blur ``EditLimits/webcamBackgroundBlur`` and edge softness
+    ///   ``EditLimits/webcamEdgeSoftness``.
     /// - Cursor: idle delay ≥ 0, click highlight and drag trail within their ``EditLimits``, trail opacity 0…1.
     /// - Blur: times clamped to 0…duration and masks without `end > start` dropped; rect kept inside 0…1;
     ///   intensity ``EditLimits/blurIntensity``.
@@ -138,6 +141,9 @@ extension WebcamSettings {
         webcam.width = clamp(width, EditLimits.webcamWidth, fallback: fallback.width)
         webcam.cornerRadius = clamp(cornerRadius, EditLimits.webcamCornerRadius, fallback: fallback.cornerRadius)
         webcam.syncOffset = clamp(syncOffset, EditLimits.webcamSyncOffset, fallback: 0)
+        webcam.sourceAspect = sourceAspect.flatMap {
+            $0.isFinite ? clamp($0, EditLimits.webcamSourceAspect, fallback: 1) : nil
+        }
         webcam.background.blurAmount = clamp(
             background.blurAmount, EditLimits.webcamBackgroundBlur, fallback: fallback.background.blurAmount)
         webcam.background.edgeSoftness = clamp(

@@ -173,6 +173,47 @@ struct WebcamBackgroundModelTests {
         #expect(partial == WebcamBackground(effect: .blur))
     }
 
+    @Test func sourceAspectAndNewAspectsRoundTripAndOldFilesHaveNone() throws {
+        let old = #"""
+            {"enabled":true,"origin":{"x":0.78,"y":0.72},"width":0.2,"aspect":"square","cornerRadius":0.1,
+             "mirrored":false,"shadow":true,"syncOffset":0}
+            """#
+        let decoded = try JSONDecoder().decode(WebcamSettings.self, from: Data(old.utf8))
+        #expect(decoded.aspect == .square)
+        #expect(decoded.sourceAspect == nil)
+        // Saving an uncorrected webcam writes no key, so files stay as they were.
+        #expect(!String(decoding: try JSONEncoder().encode(WebcamSettings()), as: UTF8.self).contains("sourceAspect"))
+
+        for aspect in WebcamSettings.Aspect.allCases {
+            let webcam = WebcamSettings(aspect: aspect, sourceAspect: 4.0 / 3.0)
+            #expect(try JSONDecoder().decode(WebcamSettings.self, from: JSONEncoder().encode(webcam)) == webcam)
+        }
+        #expect(WebcamSettings.Aspect.allCases.map(\.rawValue) == ["wide", "standard", "square", "portrait"])
+    }
+
+    @Test(arguments: [(Double?.none, Double?.none), (4.0 / 3.0, 4.0 / 3.0), (9, 2.5), (0.1, 0.4), (.nan, nil)])
+    func sourceAspectIsClamped(value: Double?, expected: Double?) {
+        var config = EditConfig(segments: [Segment(start: 0, end: 10)])
+        config.webcam.sourceAspect = value
+        #expect(config.normalized(duration: 10).webcam.sourceAspect == expected)
+    }
+
+    /// The correction belongs to the recording: presets don't store it, and applying one keeps the recording's.
+    @Test func presetsLeaveTheSourceAspectAlone() {
+        var corrected = EditConfig(segments: [Segment(start: 0, end: 10)])
+        corrected.webcam.sourceAspect = 4.0 / 3.0
+        corrected.webcam.aspect = .portrait
+        let preset = EditPreset(name: "Look", from: corrected)
+        #expect(preset.webcam.sourceAspect == nil)
+        #expect(preset.webcam.aspect == .portrait)
+
+        var target = EditConfig(segments: [Segment(start: 0, end: 10)])
+        target.webcam.sourceAspect = 1.5
+        let applied = preset.applied(to: target)
+        #expect(applied.webcam.sourceAspect == 1.5)
+        #expect(applied.webcam.aspect == .portrait)
+    }
+
     @Test func seeThroughAndCutout() {
         #expect(!WebcamBackground(effect: .blur).isSeeThrough)
         #expect(WebcamBackground(effect: .remove, removalStyle: .cutout).isCutout)

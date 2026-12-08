@@ -120,31 +120,48 @@ public struct CanvasLayout: Sendable, Equatable {
 }
 
 /// Webcam overlay geometry.
+///
+/// The camera image is first shown at its *display* size: its pixel height, with the width set by
+/// ``WebcamSettings/sourceAspect`` (the recorded width when that's nil). `aspect` then takes a centred crop of
+/// that. Crop rects stay in camera pixels, so drawing a crop into the overlay frame stretches it back to shape.
 public enum WebcamLayout {
-    /// The overlay rect in canvas pixels (y down). `origin` and `width` are fractions of the canvas; the height
-    /// follows the camera's aspect (`.wide`) or equals the width (`.square`).
-    public static func frame(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> CGRect {
-        let w = max(settings.width, 0) * canvasSize.width
-        let aspect: Double
-        switch settings.aspect {
-        case .wide: aspect = cameraSize.height > 0 ? cameraSize.width / cameraSize.height : 16.0 / 9.0
-        case .square: aspect = 1
-        }
-        return CGRect(
-            x: settings.origin.x * canvasSize.width, y: settings.origin.y * canvasSize.height, width: w,
-            height: w / aspect)
+    /// The camera image's display size: `cameraSize` with its width rescaled to `sourceAspect`.
+    public static func displaySize(cameraSize: CGSize, sourceAspect: Double?) -> CGSize {
+        guard let ratio = sourceAspect, ratio.isFinite, ratio > 0, cameraSize.height > 0 else { return cameraSize }
+        return CGSize(width: cameraSize.height * ratio, height: cameraSize.height)
     }
 
-    /// The part of the camera image shown (camera pixels, y down): all of it, or a centred square.
-    public static func cropRect(for aspect: WebcamSettings.Aspect, cameraSize: CGSize) -> CGRect {
-        switch aspect {
-        case .wide:
+    /// Width ÷ height of the overlay: the `aspect`'s ratio, or the corrected camera's for `.wide`.
+    public static func aspectRatio(for settings: WebcamSettings, cameraSize: CGSize) -> Double {
+        if let ratio = settings.aspect.ratio { return ratio }
+        let display = displaySize(cameraSize: cameraSize, sourceAspect: settings.sourceAspect)
+        return display.width > 0 && display.height > 0 ? display.width / display.height : 16.0 / 9.0
+    }
+
+    /// The overlay rect in canvas pixels (y down). `origin` and `width` are fractions of the canvas; the height
+    /// follows ``aspectRatio(for:cameraSize:)``.
+    public static func frame(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> CGRect {
+        let w = max(settings.width, 0) * canvasSize.width
+        return CGRect(
+            x: settings.origin.x * canvasSize.width, y: settings.origin.y * canvasSize.height, width: w,
+            height: w / aspectRatio(for: settings, cameraSize: cameraSize))
+    }
+
+    /// The part of the camera image shown (camera pixels, y down): the largest centred rect with the overlay's
+    /// aspect ratio in display space (all of it for `.wide`).
+    public static func cropRect(for settings: WebcamSettings, cameraSize: CGSize) -> CGRect {
+        let display = displaySize(cameraSize: cameraSize, sourceAspect: settings.sourceAspect)
+        guard settings.aspect != .wide, display.width > 0, display.height > 0 else {
             return CGRect(origin: .zero, size: cameraSize)
-        case .square:
-            let side = min(cameraSize.width, cameraSize.height)
-            return CGRect(
-                x: (cameraSize.width - side) / 2, y: (cameraSize.height - side) / 2, width: side, height: side)
         }
+        let target = aspectRatio(for: settings, cameraSize: cameraSize)
+        var w = display.width
+        var h = display.height
+        if w / h > target { w = h * target } else { h = w / target }
+        let pixelsPerUnit = cameraSize.width / display.width
+        return CGRect(
+            x: (display.width - w) / 2 * pixelsPerUnit, y: (display.height - h) / 2, width: w * pixelsPerUnit,
+            height: h)
     }
 
     /// Corner radius in canvas pixels: `cornerRadius × shorter side` (0.5 = circle or pill).

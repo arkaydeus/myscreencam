@@ -288,14 +288,21 @@ extension EditorModel {
 
     /// Resizes the webcam keeping its centre (size presets).
     func setWebcamWidth(_ width: Double) {
+        reshapeWebcam("Resize Webcam") { $0.width = width }
+    }
+
+    /// Changes the webcam's size or shape keeping its centre, and keeps it inside the frame.
+    func reshapeWebcam(
+        _ action: String, coalesce: AnyHashable? = nil, _ change: (inout WebcamSettings) -> Void
+    ) {
         var webcam = edit.webcam
-        let oldH = webcamHeightFraction(for: webcam)
         let cx = webcam.origin.x + webcam.width / 2
-        let cy = webcam.origin.y + oldH / 2
-        webcam.width = width
-        let newH = webcamHeightFraction(for: webcam)
+        let cy = webcam.origin.y + webcamHeightFraction(for: webcam) / 2
+        change(&webcam)
+        let w = webcam.width
+        let h = webcamHeightFraction(for: webcam)
         webcam.origin = NormPoint(
-            x: min(max(cx - width / 2, 0), max(0, 1 - width)), y: min(max(cy - newH / 2, 0), max(0, 1 - newH)))
-        update("Resize Webcam") { $0.webcam = webcam }
+            x: min(max(cx - w / 2, 0), max(0, 1 - w)), y: min(max(cy - h / 2, 0), max(0, 1 - h)))
+        update(action, coalesce: coalesce) { $0.webcam = webcam }
     }
 }

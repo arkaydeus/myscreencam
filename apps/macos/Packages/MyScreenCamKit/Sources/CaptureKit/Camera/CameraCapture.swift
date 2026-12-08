@@ -43,12 +43,17 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
     /// The format chosen for the device.
     public let format: CameraFormatInfo
 
+    private let device: AVCaptureDevice
     private let output: AVCaptureVideoDataOutput
+    /// The device format and frame duration ``applyFormat(device:configuration:)`` chose, re-asserted on start.
+    private let deviceFormat: AVCaptureDevice.Format
+    private let frameDuration: CMTime
     private let sessionQueue = DispatchQueue(label: "com.myscreencam.capture.camera.session", qos: .userInitiated)
     private let outputQueue = DispatchQueue(label: "com.myscreencam.capture.camera.output", qos: .userInteractive)
     private let lock = NSLock()
     private var handler: SampleHandler?
     private var dropped = 0
+    private var checkedFrameSize = false
 
     /// Opens the device and configures the session (not yet running). Needs camera permission to deliver frames.
     public init(configuration: CameraConfiguration) throws {
@@ -58,10 +63,12 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         }
         let session = AVCaptureSession()
         let output = AVCaptureVideoDataOutput()
-        try Self.configure(session, device: device, output: output)
+        format = try Self.configure(session, device: device, output: output, configuration: configuration)
         self.session = session
+        self.device = device
         self.output = output
-        format = try Self.applyFormat(device: device, configuration: configuration)
+        deviceFormat = device.activeFormat
+        frameDuration = device.activeVideoMinFrameDuration
         super.init()
         output.setSampleBufferDelegate(self, queue: outputQueue)
     }
@@ -75,10 +82,27 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
     public func startRunning() async {
         await withCheckedContinuation { continuation in
             sessionQueue.async { [self] in
-                if !session.isRunning { session.startRunning() }
+                if !session.isRunning { startKeepingFormat() }
                 continuation.resume()
             }
         }
+    }
+
+    /// Starts the session without letting it pick its own camera format. macOS has no `.inputPriority` preset: a
+    /// session may still configure the device for its preset when it starts, and then delivers frames of a
+    /// different size (say 4:3) from the format chosen here and written to `meta.json`. Apple's advice is to hold
+    /// the device's configuration lock across `startRunning`; the format is re-applied in case it changed anyway.
+    private func startKeepingFormat() {
+        let locked = (try? device.lockForConfiguration()) != nil
+        session.startRunning()
+        guard locked else { return }
+        if device.activeFormat != deviceFormat {
+            Log.app.warning("Camera format changed on start; restoring \(self.format.width)x\(self.format.height)")
+            device.activeFormat = deviceFormat
+            device.activeVideoMinFrameDuration = frameDuration
+            device.activeVideoMaxFrameDuration = frameDuration
+        }
+        device.unlockForConfiguration()
     }
 
     public func stopRunning() async {
@@ -95,9 +119,12 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         lock.withLock { self.handler = handler }
     }
 
+    /// Adds the input and output and applies the chosen format in one configuration, so committing the new
+    /// topology can't reconfigure the device afterwards.
     private static func configure(
-        _ session: AVCaptureSession, device: AVCaptureDevice, output: AVCaptureVideoDataOutput
-    ) throws {
+        _ session: AVCaptureSession, device: AVCaptureDevice, output: AVCaptureVideoDataOutput,
+        configuration: CameraConfiguration
+    ) throws -> CameraFormatInfo {
         let input: AVCaptureDeviceInput
         do { input = try AVCaptureDeviceInput(device: device) } catch {
             throw CaptureError.deviceUnavailable(error.localizedDescription)
@@ -112,6 +139,7 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         output.alwaysDiscardsLateVideoFrames = true
         guard session.canAddOutput(output) else { throw CaptureError.deviceUnavailable("output rejected") }
         session.addOutput(output)
+        return try applyFormat(device: device, configuration: configuration)
     }
 
     /// Chooses the device format closest to the configuration and locks the frame rate.
@@ -161,6 +189,7 @@ extension CameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
     ) {
         guard let handler = lock.withLock({ handler }) else { return }
+        checkFrameSize(sampleBuffer)
         Log.signposter.emitEvent("camera.frame")
         handler(Self.onHostClock(sampleBuffer, clock: session.synchronizationClock) ?? sampleBuffer)
     }
@@ -169,6 +198,21 @@ extension CameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
         _ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
     ) {
         lock.withLock { dropped += 1 }
+    }
+
+    /// Logs, once, when the camera delivers frames of another size than ``format`` (the size `webcam.mov` is
+    /// encoded at). The writer crops such frames to fill rather than stretching them; this records that it happened.
+    private func checkFrameSize(_ sampleBuffer: CMSampleBuffer) {
+        let isFirst = lock.withLock {
+            defer { checkedFrameSize = true }
+            return !checkedFrameSize
+        }
+        guard isFirst, let pixels = sampleBuffer.imageBuffer else { return }
+        let width = CVPixelBufferGetWidth(pixels)
+        let height = CVPixelBufferGetHeight(pixels)
+        guard width != format.width || height != format.height else { return }
+        Log.app.warning(
+            "Camera delivers \(width)x\(height), not the chosen \(self.format.width)x\(self.format.height)")
     }
 
     /// Converts the buffer's timestamps from the session's synchronisation clock to the host clock. Returns nil

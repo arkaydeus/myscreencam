@@ -73,3 +73,27 @@ struct CameraFormatIntegrationTests {
         }
     }
 }
+
+/// Live camera frames: runs only where this process already has camera permission (never prompts).
+@Suite(.enabled(if: AVCaptureDevice.authorizationStatus(for: .video) == .authorized && !cameraDevices().isEmpty))
+struct LiveCameraTests {
+    /// macOS sessions can reconfigure the device's format when they start. The frames must still be the size
+    /// ``CameraCapture/format`` reports, since that's the size `webcam.mov` is encoded at.
+    @Test func deliversFramesAtTheChosenFormat() async throws {
+        for device in cameraDevices() {
+            let camera = try CameraCapture(configuration: CameraConfiguration(deviceID: device.uniqueID))
+            let sizes = AsyncStream.makeStream(of: CGSize.self)
+            camera.setSampleHandler { buffer in
+                guard let pixels = buffer.imageBuffer else { return }
+                sizes.continuation.yield(
+                    CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels)))
+            }
+            await camera.startRunning()
+            var iterator = sizes.stream.makeAsyncIterator()
+            let size = await iterator.next()
+            camera.setSampleHandler(nil)
+            await camera.stopRunning()
+            #expect(size == CGSize(width: camera.format.width, height: camera.format.height), "\(device.localizedName)")
+        }
+    }
+}

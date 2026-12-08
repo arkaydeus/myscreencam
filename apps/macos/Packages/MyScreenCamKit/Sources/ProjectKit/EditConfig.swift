@@ -166,11 +166,26 @@ public struct ZoomKeyframe: Codable, Sendable, Hashable, Identifiable {
 // MARK: - Webcam
 
 public struct WebcamSettings: Codable, Sendable, Equatable {
+    /// The overlay's shape. Every case but `.wide` is a centred crop of the (corrected) camera image.
     public enum Aspect: String, Codable, Sendable, CaseIterable {
-        /// The camera's own aspect ratio.
+        /// The whole camera image, at its own aspect ratio (after ``WebcamSettings/sourceAspect``).
         case wide
+        /// Centre-cropped to 4:3.
+        case standard
         /// Centre-cropped to 1:1.
         case square
+        /// Centre-cropped to 3:4.
+        case portrait
+
+        /// Width ÷ height of the overlay; nil for `.wide`, which follows the camera.
+        public var ratio: Double? {
+            switch self {
+            case .wide: nil
+            case .standard: 4.0 / 3.0
+            case .square: 1
+            case .portrait: 3.0 / 4.0
+            }
+        }
     }
 
     public var enabled: Bool
@@ -179,6 +194,11 @@ public struct WebcamSettings: Codable, Sendable, Equatable {
     /// Width as a fraction of the output frame's width; height follows from `aspect`.
     public var width: Double
     public var aspect: Aspect
+    /// The shape (width ÷ height) the camera image is shown at, before `aspect` crops it; nil shows it as
+    /// recorded. Corrects recordings whose camera pixels are stretched: earlier builds could squeeze a camera's 4:3
+    /// image into a 16:9 `webcam.mov`. A property of the recording, so presets leave it alone. Absent in files
+    /// written before it existed.
+    public var sourceAspect: Double?
     /// Corner radius as a fraction of the overlay's shorter side (0 = square, 0.5 = circle/pill).
     public var cornerRadius: Double
     public var mirrored: Bool
@@ -191,12 +211,13 @@ public struct WebcamSettings: Codable, Sendable, Equatable {
     public init(
         enabled: Bool = true, origin: NormPoint = NormPoint(x: 0.78, y: 0.72), width: Double = 0.2,
         aspect: Aspect = .wide, cornerRadius: Double = 0.1, mirrored: Bool = false, shadow: Bool = true,
-        syncOffset: Double = 0, background: WebcamBackground = WebcamBackground()
+        syncOffset: Double = 0, background: WebcamBackground = WebcamBackground(), sourceAspect: Double? = nil
     ) {
         self.enabled = enabled
         self.origin = origin
         self.width = width
         self.aspect = aspect
+        self.sourceAspect = sourceAspect
         self.cornerRadius = cornerRadius
         self.mirrored = mirrored
         self.shadow = shadow
@@ -205,7 +226,7 @@ public struct WebcamSettings: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, origin, width, aspect, cornerRadius, mirrored, shadow, syncOffset, background
+        case enabled, origin, width, aspect, sourceAspect, cornerRadius, mirrored, shadow, syncOffset, background
     }
 
     public init(from decoder: any Decoder) throws {
@@ -214,6 +235,7 @@ public struct WebcamSettings: Codable, Sendable, Equatable {
         origin = try c.decode(NormPoint.self, forKey: .origin)
         width = try c.decode(Double.self, forKey: .width)
         aspect = try c.decode(Aspect.self, forKey: .aspect)
+        sourceAspect = try c.decodeIfPresent(Double.self, forKey: .sourceAspect)
         cornerRadius = try c.decode(Double.self, forKey: .cornerRadius)
         mirrored = try c.decode(Bool.self, forKey: .mirrored)
         shadow = try c.decode(Bool.self, forKey: .shadow)

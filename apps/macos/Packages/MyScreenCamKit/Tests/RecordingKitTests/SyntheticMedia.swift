@@ -13,12 +13,15 @@ import Testing
 final class SyntheticVideo {
     let width: Int
     let height: Int
+    /// When set, frames are a white square of this side centred on black instead of the luma ramp.
+    let squareSide: Int?
     private let pool: CVPixelBufferPool
     private var frameIndex = 0
 
-    init(width: Int, height: Int) throws {
+    init(width: Int, height: Int, squareSide: Int? = nil) throws {
         self.width = width
         self.height = height
+        self.squareSide = squareSide
         let attributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: width,
@@ -59,8 +62,13 @@ final class SyntheticVideo {
             let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
             let bytes = base.assumingMemoryBound(to: UInt8.self)
             for row in 0..<rows {
-                memset(
-                    bytes + row * bytesPerRow, plane == 0 ? Int32((row + frameIndex * 7) % 220 + 16) : 128, bytesPerRow)
+                let line = bytes + row * bytesPerRow
+                guard plane == 0, let side = squareSide else {
+                    memset(line, plane == 0 ? Int32((row + frameIndex * 7) % 220 + 16) : 128, bytesPerRow)
+                    continue
+                }
+                memset(line, 16, bytesPerRow)
+                if abs(row - height / 2) < side / 2 { memset(line + (width - side) / 2, 235, side) }
             }
         }
     }
@@ -113,7 +121,7 @@ enum TestPackages {
 
     static func configuration(
         in root: URL, width: Int, height: Int, codec: VideoCodec = .hevc, systemAudio: Bool = false,
-        microphone: Bool = false, events: Bool = false
+        microphone: Bool = false, events: Bool = false, webcam: WebcamStreamInfo? = nil
     ) throws -> RecordingPipelineConfiguration {
         let id = UUID()
         let createdAt = Date()
@@ -124,6 +132,7 @@ enum TestPackages {
             screen: ScreenStreamInfo(
                 pixelWidth: width, pixelHeight: height, scale: 1, frameRate: 60, codec: codec.fourCC,
                 contentRectPoints: RectPoints(x: 10, y: 20, width: Double(width), height: Double(height))),
+            webcam: webcam,
             microphone: microphone ? AudioDeviceInfo(deviceID: "test-mic", name: "Test Mic") : nil,
             capturesSystemAudio: systemAudio, systemCursorHidden: true, codec: codec, recordsEvents: events,
             appVersion: "test")
