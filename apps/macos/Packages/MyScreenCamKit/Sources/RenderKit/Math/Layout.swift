@@ -139,12 +139,52 @@ public enum WebcamLayout {
     }
 
     /// The overlay rect in canvas pixels (y down). `origin` and `width` are fractions of the canvas; the height
-    /// follows ``aspectRatio(for:cameraSize:)``.
+    /// follows ``aspectRatio(for:cameraSize:)``. An overlay taller than the canvas (a wide overlay with a tall
+    /// aspect) shrinks, keeping its aspect, to the canvas height (see ``maxWidth(for:cameraSize:canvasSize:)``).
     public static func frame(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> CGRect {
-        let w = max(settings.width, 0) * canvasSize.width
+        let ratio = aspectRatio(for: settings, cameraSize: cameraSize)
+        var w = max(settings.width, 0) * canvasSize.width
+        var h = w / ratio
+        if canvasSize.height > 0, h > canvasSize.height {
+            h = canvasSize.height
+            w = h * ratio
+        }
         return CGRect(
-            x: settings.origin.x * canvasSize.width, y: settings.origin.y * canvasSize.height, width: w,
-            height: w / aspectRatio(for: settings, cameraSize: cameraSize))
+            x: settings.origin.x * canvasSize.width, y: settings.origin.y * canvasSize.height, width: w, height: h)
+    }
+
+    /// The largest `width` (fraction of the canvas width) whose overlay still fits the canvas height.
+    public static func maxWidth(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> Double {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return 1 }
+        return min(1, canvasSize.height * aspectRatio(for: settings, cameraSize: cameraSize) / canvasSize.width)
+    }
+
+    /// `origin`, moved as little as possible so the overlay lies inside the canvas.
+    public static func clampedOrigin(
+        _ origin: NormPoint, for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize
+    ) -> NormPoint {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return origin.clamped }
+        let size = frame(for: settings, cameraSize: cameraSize, canvasSize: canvasSize).size
+        let w = size.width / canvasSize.width
+        let h = size.height / canvasSize.height
+        return NormPoint(x: min(max(origin.x, 0), max(0, 1 - w)), y: min(max(origin.y, 0), max(0, 1 - h)))
+    }
+
+    /// `settings` after `change` (a new size, aspect or camera correction), keeping the overlay's centre: the width
+    /// is limited to what fits the canvas height, and the overlay is moved back inside the canvas if needed.
+    public static func reshaped(
+        _ settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize, _ change: (inout WebcamSettings) -> Void
+    ) -> WebcamSettings {
+        var next = settings
+        change(&next)
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return next }
+        let old = frame(for: settings, cameraSize: cameraSize, canvasSize: canvasSize)
+        next.width = min(next.width, maxWidth(for: next, cameraSize: cameraSize, canvasSize: canvasSize))
+        let size = frame(for: next, cameraSize: cameraSize, canvasSize: canvasSize).size
+        let centred = NormPoint(
+            x: (old.midX - size.width / 2) / canvasSize.width, y: (old.midY - size.height / 2) / canvasSize.height)
+        next.origin = clampedOrigin(centred, for: next, cameraSize: cameraSize, canvasSize: canvasSize)
+        return next
     }
 
     /// The part of the camera image shown (camera pixels, y down): the largest centred rect with the overlay's

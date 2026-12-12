@@ -658,11 +658,8 @@ final class PreviewNSView: NSView {
         case .webcam(let start, let from):
             let video = geometry.videoRect(inViewOfSize: bounds.size)
             guard video.width > 0, video.height > 0 else { return }
-            let w = model.edit.webcam.width
-            let h = model.webcamHeightFraction(for: model.edit.webcam)
-            let origin = NormPoint(
-                x: min(max(start.x + (p.x - from.x) / video.width, 0), max(0, 1 - w)),
-                y: min(max(start.y + (p.y - from.y) / video.height, 0), max(0, 1 - h)))
+            let origin = model.clampedWebcamOrigin(
+                NormPoint(x: start.x + (p.x - from.x) / video.width, y: start.y + (p.y - from.y) / video.height))
             model.update("Move Webcam") { $0.webcam.origin = origin }
         case .maskMove(let id, let start, let from):
             let s = sourcePoint(p, geometry, zoom: zoomState)
