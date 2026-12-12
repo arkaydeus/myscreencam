@@ -46,14 +46,13 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
     private let device: AVCaptureDevice
     private let output: AVCaptureVideoDataOutput
     /// The device format and frame duration ``applyFormat(device:configuration:)`` chose, re-asserted on start.
-    private let deviceFormat: AVCaptureDevice.Format
-    private let frameDuration: CMTime
+    private let choice: CameraFormatChoice<AVCaptureDevice.Format>
     private let sessionQueue = DispatchQueue(label: "com.myscreencam.capture.camera.session", qos: .userInitiated)
     private let outputQueue = DispatchQueue(label: "com.myscreencam.capture.camera.output", qos: .userInteractive)
     private let lock = NSLock()
     private var handler: SampleHandler?
     private var dropped = 0
-    private var checkedFrameSize = false
+    private var frameSizeCheck: FrameSizeCheck
 
     /// Opens the device and configures the session (not yet running). Needs camera permission to deliver frames.
     public init(configuration: CameraConfiguration) throws {
@@ -63,13 +62,16 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         }
         let session = AVCaptureSession()
         let output = AVCaptureVideoDataOutput()
-        format = try Self.configure(session, device: device, output: output, configuration: configuration)
+        let applied = try Self.configure(session, device: device, output: output, configuration: configuration)
+        format = applied.info
+        choice = applied.choice
+        frameSizeCheck = FrameSizeCheck(width: applied.info.width, height: applied.info.height)
         self.session = session
         self.device = device
         self.output = output
-        deviceFormat = device.activeFormat
-        frameDuration = device.activeVideoMinFrameDuration
         super.init()
+        // Committing the configuration shouldn't change the format, but if it did, put the choice back now.
+        keepFormat(reason: "configuring")
         output.setSampleBufferDelegate(self, queue: outputQueue)
     }
 
@@ -96,13 +98,27 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         let locked = (try? device.lockForConfiguration()) != nil
         session.startRunning()
         guard locked else { return }
-        if device.activeFormat != deviceFormat {
-            Log.app.warning("Camera format changed on start; restoring \(self.format.width)x\(self.format.height)")
-            device.activeFormat = deviceFormat
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
-        }
+        restoreChoice(reason: "starting")
         device.unlockForConfiguration()
+    }
+
+    /// Locks the device and re-applies the chosen format and frame duration where they drifted.
+    private func keepFormat(reason: String) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        restoreChoice(reason: reason)
+        device.unlockForConfiguration()
+    }
+
+    /// Needs the device's configuration lock.
+    private func restoreChoice(reason: String) {
+        let restored = choice.restore(on: device)
+        if restored.contains(.format) {
+            Log.app.warning(
+                "Camera format changed while \(reason); restored \(self.format.width)x\(self.format.height)")
+        }
+        if restored.contains(.frameDuration) {
+            Log.app.warning("Camera frame rate changed while \(reason); restored \(self.format.frameRate) fps")
+        }
     }
 
     public func stopRunning() async {
@@ -116,7 +132,11 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
 
     /// Sets (or clears) the recording handler. Called on the camera output queue for every frame.
     public func setSampleHandler(_ handler: SampleHandler?) {
-        lock.withLock { self.handler = handler }
+        lock.withLock {
+            // A new recording reports its own frame-size mismatch.
+            if handler != nil { frameSizeCheck.reset() }
+            self.handler = handler
+        }
     }
 
     /// Adds the input and output and applies the chosen format in one configuration, so committing the new
@@ -124,7 +144,7 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
     private static func configure(
         _ session: AVCaptureSession, device: AVCaptureDevice, output: AVCaptureVideoDataOutput,
         configuration: CameraConfiguration
-    ) throws -> CameraFormatInfo {
+    ) throws -> AppliedCameraFormat {
         let input: AVCaptureDeviceInput
         do { input = try AVCaptureDeviceInput(device: device) } catch {
             throw CaptureError.deviceUnavailable(error.localizedDescription)
@@ -142,10 +162,16 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         return try applyFormat(device: device, configuration: configuration)
     }
 
+    /// What ``applyFormat(device:configuration:)`` chose: the reported format and the device settings behind it.
+    struct AppliedCameraFormat {
+        var info: CameraFormatInfo
+        var choice: CameraFormatChoice<AVCaptureDevice.Format>
+    }
+
     /// Chooses the device format closest to the configuration and locks the frame rate.
     static func applyFormat(
         device: AVCaptureDevice, configuration: CameraConfiguration
-    ) throws -> CameraFormatInfo {
+    ) throws -> AppliedCameraFormat {
         let formats = device.formats
         let candidates = formats.map { format in
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
@@ -178,9 +204,10 @@ public final class CameraCapture: NSObject, @unchecked Sendable {
         } catch {
             throw CaptureError.deviceUnavailable(error.localizedDescription)
         }
-        return CameraFormatInfo(
+        let info = CameraFormatInfo(
             deviceID: device.uniqueID, name: device.localizedName, width: candidates[index].width,
             height: candidates[index].height, frameRate: Int(rate.rounded()))
+        return AppliedCameraFormat(info: info, choice: CameraFormatChoice(format: chosen, frameDuration: duration))
     }
 }
 
@@ -200,17 +227,14 @@ extension CameraCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
         lock.withLock { dropped += 1 }
     }
 
-    /// Logs, once, when the camera delivers frames of another size than ``format`` (the size `webcam.mov` is
-    /// encoded at). The writer crops such frames to fill rather than stretching them; this records that it happened.
+    /// Logs, once per recording, the first frame of another size than ``format`` (the size `webcam.mov` is encoded
+    /// at), even when earlier frames matched. The writer crops such frames to fill rather than stretching them; this
+    /// records that it happened.
     private func checkFrameSize(_ sampleBuffer: CMSampleBuffer) {
-        let isFirst = lock.withLock {
-            defer { checkedFrameSize = true }
-            return !checkedFrameSize
-        }
-        guard isFirst, let pixels = sampleBuffer.imageBuffer else { return }
+        guard let pixels = sampleBuffer.imageBuffer else { return }
         let width = CVPixelBufferGetWidth(pixels)
         let height = CVPixelBufferGetHeight(pixels)
-        guard width != format.width || height != format.height else { return }
+        guard lock.withLock({ frameSizeCheck.isFirstMismatch(width: width, height: height) }) else { return }
         Log.app.warning(
             "Camera delivers \(width)x\(height), not the chosen \(self.format.width)x\(self.format.height)")
     }
