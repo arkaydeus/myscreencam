@@ -40,6 +40,10 @@ enum EncoderSettings {
 
     /// Hardware real-time video encoding with ~1 s keyframe spacing (responsive scrubbing) and no frame
     /// reordering (lower latency, simpler VFR timing). BT.709 tags match the capture colour matrix.
+    ///
+    /// Camera frames that don't match `width × height` are scaled to fill and centre-cropped, never stretched:
+    /// `AVAssetWriterInput`'s default scaling fills the box non-uniformly, so a camera that delivers 4:3 into a
+    /// 16:9 file came out squeezed wide. Screen frames always match their size.
     static func video(
         codec: VideoCodec, width: Int, height: Int, frameRate: Int, isCamera: Bool
     ) -> [String: Any] {
@@ -56,6 +60,7 @@ enum EncoderSettings {
                 kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
             ],
         ]
+        if isCamera { settings[AVVideoScalingModeKey] = AVVideoScalingModeResizeAspectFill }
         guard codec != .proRes422Proxy else { return settings }
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: averageBitRate(

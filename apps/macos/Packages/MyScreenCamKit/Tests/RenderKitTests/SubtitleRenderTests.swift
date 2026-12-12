@@ -82,20 +82,17 @@ struct SubtitleRenderTests {
         let project = try await TestMedia.project(edit: edit)
         let layout = CanvasLayout.make(
             sourceSize: CGSize(width: 640, height: 360), background: edit.background, sizing: .scale(1))
-        let snapshot = RenderSnapshot(
-            edit: edit, timeline: EditTimeline(segments: edit.segments), layout: layout,
-            trackIDs: CompositionTrackIDs(screen: 1), resources: ProjectResources(project: project))
         let screen = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(
             to: CGRect(x: 0, y: 0, width: 640, height: 360))
-        let image = FrameRenderer.compose(
-            screen: screen, webcam: nil, snapshot: snapshot, sourceTime: t, canvasSize: layout.canvasSize)
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(
-            nil, 640, 360, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
-            &buffer)
-        let output = try #require(buffer)
-        try RenderContext.render(image, into: output)
-        return Bitmap(pixelBuffer: output)
+        // Building a snapshot can rasterize, which blocks on the shared context: see `offCooperativePool`.
+        let image = try await offCooperativePool {
+            let snapshot = RenderSnapshot(
+                edit: edit, timeline: EditTimeline(segments: edit.segments), layout: layout,
+                trackIDs: CompositionTrackIDs(screen: 1), resources: ProjectResources(project: project))
+            return FrameRenderer.compose(
+                screen: screen, webcam: nil, snapshot: snapshot, sourceTime: t, canvasSize: layout.canvasSize)
+        }
+        return try await renderedBitmap(image, width: 640, height: 360)
     }
 
     @Test func activeCueIsDrawnInItsBoxOnly() async throws {
@@ -397,19 +394,14 @@ struct SubtitleHighlightRenderTests {
     private func halves(
         _ highlight: Range<Int>?, style: SubtitleStyle, lit: (Int, Int, Int) = (0, 255, 0), split: Double = 0.5,
         spoken: Int? = nil
-    ) throws -> Halves {
+    ) async throws -> Halves {
         let raster = try #require(
             SubtitleRasterCache.render(
                 text: "one two", style: style, canvasSize: CGSize(width: 640, height: 360),
                 grow: style.highlightGrow, highlight: highlight, spoken: spoken))
         let extent = raster.image.extent
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(
-            nil, Int(extent.width), Int(extent.height), kCVPixelFormatType_32BGRA,
-            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
-        let output = try #require(buffer)
-        try RenderContext.render(raster.image, into: output)
-        let bitmap = Bitmap(pixelBuffer: output)
+        let bitmap = try await renderedBitmap(
+            raster.image, width: Int(extent.width), height: Int(extent.height))
         var result = Halves()
         let middle = Int(extent.width * split)
         for y in 0..<Int(extent.height) {
@@ -426,32 +418,32 @@ struct SubtitleHighlightRenderTests {
         return result
     }
 
-    @Test func onlyTheHighlightedWordTakesTheHighlightColour() throws {
+    @Test func onlyTheHighlightedWordTakesTheHighlightColour() async throws {
         var style = SubtitleStyle(size: 0.12, textColor: .white, outlineWidth: 0, background: false)
         style.highlightColor = RGBAColor(r: 0, g: 1, b: 0)
         style.highlightGrow = 0
 
-        let none = try halves(nil, style: style)
+        let none = try await halves(nil, style: style)
         #expect(none.lit.left + none.lit.right == 0)
         #expect(none.white.left > 50 && none.white.right > 50)
 
         // The first word lit: the words after it stay in the text colour.
-        let first = try halves(0..<3, style: style)
+        let first = try await halves(0..<3, style: style)
         #expect(first.lit.left > 50 && first.lit.right == 0)
         #expect(first.white.right > 50)
 
-        let second = try halves(4..<7, style: style)
+        let second = try await halves(4..<7, style: style)
         #expect(second.lit.right > 50 && second.lit.left == 0)
         #expect(second.white.left > 50)
     }
 
-    @Test func boxModeDrawsABoxBehindTheWordInTheTextColour() throws {
+    @Test func boxModeDrawsABoxBehindTheWordInTheTextColour() async throws {
         var style = SubtitleStyle(size: 0.12, textColor: .white, outlineWidth: 0, background: false)
         style.highlightColor = RGBAColor(r: 0, g: 1, b: 0)
         style.highlightGrow = 0
-        let text = try halves(0..<3, style: style)
+        let text = try await halves(0..<3, style: style)
         style.highlightMode = .box
-        let box = try halves(0..<3, style: style)
+        let box = try await halves(0..<3, style: style)
         // The box fills far more than the word's glyphs did, and the word on it stays white.
         #expect(box.lit.left > 3 * text.lit.left)
         // Its padding may reach just past the middle, between the words.
@@ -460,39 +452,39 @@ struct SubtitleHighlightRenderTests {
 
         // A grown word's box grows with it.
         style.highlightGrow = 0.3
-        let grown = try halves(0..<3, style: style, split: 0.6)
+        let grown = try await halves(0..<3, style: style, split: 0.6)
         #expect(Double(grown.lit.left) > 1.4 * Double(box.lit.left))
     }
 
-    @Test func upcomingWordsAreDimmed() throws {
+    @Test func upcomingWordsAreDimmed() async throws {
         // Over an opaque black box, a faded white word is grey.
         var style = SubtitleStyle(
             size: 0.12, textColor: .white, outlineWidth: 0.1, outlineColor: RGBAColor(r: 1, g: 0, b: 0),
             background: true, backgroundColor: .black, backgroundOpacity: 1)
         style.highlightGrow = 0
         let grey = (128, 128, 128)
-        let plain = try halves(nil, style: style, lit: grey, spoken: 3)
+        let plain = try await halves(nil, style: style, lit: grey, spoken: 3)
         #expect(plain.white.left > 50 && plain.white.right > 50)
         style.dimUpcoming = true
         // "one" spoken, "two" not yet.
-        let dimmed = try halves(nil, style: style, lit: grey, spoken: 3)
+        let dimmed = try await halves(nil, style: style, lit: grey, spoken: 3)
         #expect(abs(dimmed.white.left - plain.white.left) < plain.white.left / 10)
         #expect(dimmed.white.right == 0)
         #expect(dimmed.lit.right > plain.white.right / 2)
         #expect(dimmed.lit.left == 0)
         // Before the first word everything waits; without word timing (no offset) nothing is dimmed.
-        #expect(try halves(nil, style: style, lit: grey, spoken: 0).white.left == 0)
-        #expect(try halves(nil, style: style, lit: grey).white.right > 50)
+        #expect(try await halves(nil, style: style, lit: grey, spoken: 0).white.left == 0)
+        #expect(try await halves(nil, style: style, lit: grey).white.right > 50)
     }
 
-    @Test func highlightedWordGrowsInPlace() throws {
+    @Test func highlightedWordGrowsInPlace() async throws {
         var style = SubtitleStyle(size: 0.12, textColor: .white, outlineWidth: 0, background: false)
         style.highlightColor = RGBAColor(r: 0, g: 1, b: 0)
         style.highlightGrow = 0
-        let normal = try halves(0..<3, style: style, split: 0.6)
+        let normal = try await halves(0..<3, style: style, split: 0.6)
         style.highlightGrow = 0.3
         // The grown first word reaches a little past the middle; "two" is pushed right to make room.
-        let grown = try halves(0..<3, style: style, split: 0.6)
+        let grown = try await halves(0..<3, style: style, split: 0.6)
         // Area grows with the square of the scale (1.3² ≈ 1.7).
         #expect(Double(grown.lit.left) > 1.4 * Double(normal.lit.left))
         #expect(grown.lit.right == 0)
@@ -500,14 +492,14 @@ struct SubtitleHighlightRenderTests {
         #expect(abs(Double(grown.white.right) / Double(normal.white.right) - 1) < 0.1)
     }
 
-    @Test func shadowIsDrawnInItsColour() throws {
+    @Test func shadowIsDrawnInItsColour() async throws {
         var style = SubtitleStyle(size: 0.12, textColor: .white, outlineWidth: 0, background: false)
         let blue = (0, 0, 255)
-        let none = try halves(nil, style: style, lit: blue)
+        let none = try await halves(nil, style: style, lit: blue)
         #expect(none.lit.left + none.lit.right == 0)
         style.shadow = SubtitleShadow(
             enabled: true, angle: 90, distance: 0.15, blur: 0, color: RGBAColor(r: 0, g: 0, b: 1), opacity: 1)
-        let shadowed = try halves(nil, style: style, lit: blue)
+        let shadowed = try await halves(nil, style: style, lit: blue)
         #expect(shadowed.lit.left > 50 && shadowed.lit.right > 50)
     }
 
@@ -536,7 +528,7 @@ struct SubtitleHighlightRenderTests {
         #expect(a.measured == b.measured)
     }
 
-    @Test func theBoxHoldsEveryWordGrownAndKeepsOneSize() throws {
+    @Test func theBoxHoldsEveryWordGrownAndKeepsOneSize() async throws {
         let canvas = CGSize(width: 1280, height: 720)
         let text = "TESTING A QUESTION TESTING."
         let style = SubtitleStyle(
@@ -553,13 +545,8 @@ struct SubtitleHighlightRenderTests {
             sizes.insert("\(raster.measured.boxSize)")
             #expect(raster.measured.textSize == plain.textSize)  // Same line breaks.
             let extent = raster.image.extent
-            var buffer: CVPixelBuffer?
-            CVPixelBufferCreate(
-                nil, Int(extent.width), Int(extent.height), kCVPixelFormatType_32BGRA,
-                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
-            let output = try #require(buffer)
-            try RenderContext.render(raster.image, into: output)
-            let bitmap = Bitmap(pixelBuffer: output)
+            let bitmap = try await renderedBitmap(
+                raster.image, width: Int(extent.width), height: Int(extent.height))
             // The box sits `bleed` in from every side; nothing bright may be drawn outside it.
             let box = CGRect(origin: CGPoint(x: raster.bleed, y: raster.bleed), size: raster.measured.boxSize)
             var outside = 0
@@ -578,7 +565,7 @@ struct SubtitleHighlightRenderTests {
                 < SubtitleLayout.measure(text, style: style, canvasSize: canvas, grow: 0.5).boxSize.width)
     }
 
-    @Test func theGrownWordSharesTheBaselineAndGrowsUpwards() throws {
+    @Test func theGrownWordSharesTheBaselineAndGrowsUpwards() async throws {
         // No descenders, so each word's lowest ink row is its baseline.
         let style = SubtitleStyle(
             size: 0.1, textColor: .white, outlineWidth: 0, background: false, highlightWords: true,
@@ -588,13 +575,8 @@ struct SubtitleHighlightRenderTests {
                 text: "HELLO THERE", style: style, canvasSize: CGSize(width: 1280, height: 720), grow: 0.5,
                 highlight: 0..<5))
         let extent = raster.image.extent
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(
-            nil, Int(extent.width), Int(extent.height), kCVPixelFormatType_32BGRA,
-            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
-        let output = try #require(buffer)
-        try RenderContext.render(raster.image, into: output)
-        let bitmap = Bitmap(pixelBuffer: output)
+        let bitmap = try await renderedBitmap(
+            raster.image, width: Int(extent.width), height: Int(extent.height))
         var green = (top: Int.max, bottom: Int.min)
         var white = (top: Int.max, bottom: Int.min)
         for y in 0..<Int(extent.height) {

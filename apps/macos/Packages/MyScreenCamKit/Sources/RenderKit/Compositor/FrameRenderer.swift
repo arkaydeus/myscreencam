@@ -205,7 +205,7 @@ enum FrameRenderer {
         let settings = snapshot.edit.webcam
         let e = webcam.extent
         let cameraSize = e.size
-        let crop = WebcamLayout.cropRect(for: settings.aspect, cameraSize: cameraSize)
+        let crop = WebcamLayout.cropRect(for: settings, cameraSize: cameraSize)
         let overlay = snapshot.webcamOverlay(cameraSize: cameraSize)
         let frame = overlay.frame
         let frameCI = overlay.frameCI
@@ -213,7 +213,8 @@ enum FrameRenderer {
         let cropCI = CGRect(
             x: e.minX + crop.minX, y: e.minY + (cameraSize.height - crop.maxY), width: crop.width, height: crop.height)
 
-        // Crops, mirrors and scales a camera-space image into the overlay frame.
+        // Crops, mirrors and scales a camera-space image into the overlay frame (non-uniformly when the settings'
+        // `sourceAspect` reshapes the camera image).
         func place(_ image: CIImage) -> CIImage {
             var placed = image.cropped(to: cropCI)
                 .transformed(by: CGAffineTransform(translationX: -cropCI.minX, y: -cropCI.minY))

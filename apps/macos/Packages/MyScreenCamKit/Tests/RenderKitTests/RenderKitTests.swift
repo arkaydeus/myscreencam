@@ -366,9 +366,142 @@ struct LayoutTests {
             WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: canvas)
                 == CGRect(x: 960, y: 270, width: 384, height: 384))
         #expect(
-            WebcamLayout.cropRect(for: .square, cameraSize: camera) == CGRect(x: 280, y: 0, width: 720, height: 720))
+            WebcamLayout.cropRect(for: settings, cameraSize: camera) == CGRect(x: 280, y: 0, width: 720, height: 720))
         settings.cornerRadius = 0.5
         #expect(WebcamLayout.cornerRadius(for: settings, frame: CGRect(x: 0, y: 0, width: 384, height: 216)) == 108)
+    }
+
+    private func close(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 1e-6 && abs(a.minY - b.minY) < 1e-6 && abs(a.width - b.width) < 1e-6
+            && abs(a.height - b.height) < 1e-6
+    }
+
+    /// (aspect, overlay height for a 384-wide overlay, crop of a 1280×720 camera) without correction.
+    @Test(arguments: [
+        (WebcamSettings.Aspect.wide, 216.0, CGRect(x: 0, y: 0, width: 1280, height: 720)),
+        (.standard, 288, CGRect(x: 160, y: 0, width: 960, height: 720)),
+        (.square, 384, CGRect(x: 280, y: 0, width: 720, height: 720)),
+        (.portrait, 512, CGRect(x: 370, y: 0, width: 540, height: 720)),
+    ])
+    func webcamAspects(aspect: WebcamSettings.Aspect, height: Double, crop: CGRect) {
+        let settings = WebcamSettings(origin: NormPoint(x: 0, y: 0), width: 0.2, aspect: aspect)
+        let camera = CGSize(width: 1280, height: 720)
+        let frame = WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: CGSize(width: 1920, height: 1080))
+        #expect(abs(frame.height - height) < 1e-9)
+        #expect(close(WebcamLayout.cropRect(for: settings, cameraSize: camera), crop))
+    }
+
+    /// A 4:3 picture stretched wide to fill a 1280×720 file: correcting the source aspect gives the overlay the
+    /// picture's shape, and crops are taken in the corrected space but returned in camera pixels.
+    @Test(arguments: [
+        (WebcamSettings.Aspect.wide, 288.0, CGRect(x: 0, y: 0, width: 1280, height: 720)),
+        (.standard, 288, CGRect(x: 0, y: 0, width: 1280, height: 720)),
+        (.square, 384, CGRect(x: 160, y: 0, width: 960, height: 720)),
+        (.portrait, 512, CGRect(x: 280, y: 0, width: 720, height: 720)),
+    ])
+    func webcamSourceAspectCorrection(aspect: WebcamSettings.Aspect, height: Double, crop: CGRect) {
+        let settings = WebcamSettings(
+            origin: NormPoint(x: 0, y: 0), width: 0.2, aspect: aspect, sourceAspect: 4.0 / 3.0)
+        let camera = CGSize(width: 1280, height: 720)
+        let display = WebcamLayout.displaySize(cameraSize: camera, sourceAspect: 4.0 / 3.0)
+        #expect(display == CGSize(width: 960, height: 720))
+        let frame = WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: CGSize(width: 1920, height: 1080))
+        #expect(abs(frame.height - height) < 1e-9)
+        #expect(close(WebcamLayout.cropRect(for: settings, cameraSize: camera), crop))
+        // Drawn into the overlay, the crop's horizontal scale is 3/4 of its vertical one: the stretch is undone.
+        let c = WebcamLayout.cropRect(for: settings, cameraSize: camera)
+        #expect(abs((frame.width / c.width) / (frame.height / c.height) - 0.75) < 1e-9)
+    }
+
+    /// A source narrower than the crop (a 3:4 picture in a 1280×720 file) under a 4:3 overlay: the crop keeps the
+    /// full pixel width, trims top and bottom equally, and drawing it undoes the stretch.
+    @Test func cropOfANarrowerSource() {
+        let settings = WebcamSettings(
+            origin: NormPoint(x: 0, y: 0), width: 0.2, aspect: .standard, sourceAspect: 0.75)
+        let camera = CGSize(width: 1280, height: 720)
+        let crop = WebcamLayout.cropRect(for: settings, cameraSize: camera)
+        #expect(close(crop, CGRect(x: 0, y: 157.5, width: 1280, height: 405)))
+        #expect(abs(crop.minY - (camera.height - crop.maxY)) < 1e-9)
+        let frame = WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: CGSize(width: 1920, height: 1080))
+        #expect(abs(frame.width / frame.height - 4.0 / 3.0) < 1e-9)
+        // Horizontal scale ÷ vertical scale = 0.75 ÷ (16/9): the 16:9 file is squeezed back to 3:4.
+        #expect(abs((frame.width / crop.width) / (frame.height / crop.height) - 0.75 / (16.0 / 9.0)) < 1e-9)
+    }
+
+    /// Overlays that would be taller than the canvas shrink to its height, keeping their aspect.
+    @Test(
+        arguments: [
+            (WebcamSettings.Aspect.portrait, 0.5, nil, 810.0),  // 960 wide would be 1280 tall
+            (.wide, 0.3, 0.4, 432),  // 576 wide at 0.4 : 1 would be 1440 tall
+            (.square, 0.5, nil, 960),  // fits: unchanged
+        ] as [(WebcamSettings.Aspect, Double, Double?, Double)])
+    func tallOverlaysFitTheCanvas(aspect: WebcamSettings.Aspect, width: Double, sourceAspect: Double?, drawn: Double) {
+        let settings = WebcamSettings(
+            origin: NormPoint(x: 0, y: 0), width: width, aspect: aspect, sourceAspect: sourceAspect)
+        let camera = CGSize(width: 1280, height: 720)
+        let canvas = CGSize(width: 1920, height: 1080)
+        let frame = WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: canvas)
+        #expect(abs(frame.width - drawn) < 1e-9)
+        #expect(frame.maxY <= canvas.height + 1e-9)
+        let ratio = WebcamLayout.aspectRatio(for: settings, cameraSize: camera)
+        #expect(abs(frame.width / frame.height - ratio) < 1e-9)
+        let maxWidth = WebcamLayout.maxWidth(for: settings, cameraSize: camera, canvasSize: canvas)
+        #expect(abs(maxWidth - min(1, canvas.height * ratio / canvas.width)) < 1e-9)
+    }
+
+    private let camera = CGSize(width: 1280, height: 720)
+    private let canvas = CGSize(width: 1920, height: 1080)
+
+    private func frame(_ settings: WebcamSettings) -> CGRect {
+        WebcamLayout.frame(for: settings, cameraSize: camera, canvasSize: canvas)
+    }
+
+    @Test func reshapingKeepsTheCentre() {
+        let settings = WebcamSettings(origin: NormPoint(x: 0.4, y: 0.4), width: 0.2)
+        let square = WebcamLayout.reshaped(settings, cameraSize: camera, canvasSize: canvas) { $0.aspect = .square }
+        #expect(square.width == 0.2)
+        #expect(abs(frame(square).midX - frame(settings).midX) < 1e-9)
+        #expect(abs(frame(square).midY - frame(settings).midY) < 1e-9)
+        let wider = WebcamLayout.reshaped(square, cameraSize: camera, canvasSize: canvas) { $0.width = 0.3 }
+        #expect(abs(frame(wider).midX - frame(settings).midX) < 1e-9)
+        #expect(abs(frame(wider).midY - frame(settings).midY) < 1e-9)
+    }
+
+    /// An overlay at the bottom-right edge that grows taller moves up just enough to stay inside.
+    @Test func reshapingAtTheEdgeStaysInside() {
+        let settings = WebcamSettings(origin: NormPoint(x: 0.8, y: 0.8), width: 0.2)
+        let square = WebcamLayout.reshaped(settings, cameraSize: camera, canvasSize: canvas) { $0.aspect = .square }
+        #expect(square.origin.x == 0.8)
+        #expect(abs(frame(square).maxY - canvas.height) < 1e-6)
+        #expect(abs(frame(square).midX - frame(settings).midX) < 1e-9)
+    }
+
+    /// A large overlay switched to a tall shape narrows to fit the canvas height, keeping its horizontal centre.
+    @Test(
+        arguments: [
+            { (s: inout WebcamSettings) in s.aspect = .portrait },
+            { (s: inout WebcamSettings) in s.sourceAspect = 0.4 },
+        ] as [@Sendable (inout WebcamSettings) -> Void])
+    func reshapingIntoATallShapeFitsTheCanvas(change: @Sendable (inout WebcamSettings) -> Void) {
+        let settings = WebcamSettings(origin: NormPoint(x: 0.25, y: 0.2), width: 0.5)
+        let tall = WebcamLayout.reshaped(settings, cameraSize: camera, canvasSize: canvas, change)
+        let f = frame(tall)
+        #expect(abs(tall.width - WebcamLayout.maxWidth(for: tall, cameraSize: camera, canvasSize: canvas)) < 1e-9)
+        #expect(abs(f.width - tall.width * canvas.width) < 1e-9)
+        #expect(f.minY >= 0 && f.maxY <= canvas.height + 1e-9)
+        #expect(abs(f.midX - frame(settings).midX) < 1e-9)
+        #expect(abs(f.width / f.height - WebcamLayout.aspectRatio(for: tall, cameraSize: camera)) < 1e-9)
+    }
+
+    @Test func clampedOriginKeepsTheOverlayInside() {
+        let settings = WebcamSettings(origin: NormPoint(x: 0, y: 0), width: 0.2, aspect: .square)
+        let origin = WebcamLayout.clampedOrigin(
+            NormPoint(x: 0.9, y: 0.95), for: settings, cameraSize: camera, canvasSize: canvas)
+        #expect(abs(origin.x - 0.8) < 1e-9)
+        #expect(abs(origin.y - (1 - 384.0 / 1080)) < 1e-9)
+        let inside = WebcamLayout.clampedOrigin(
+            NormPoint(x: 0.1, y: 0.2), for: settings, cameraSize: camera, canvasSize: canvas)
+        #expect(inside == NormPoint(x: 0.1, y: 0.2))
     }
 
     @Test func blurRect() {

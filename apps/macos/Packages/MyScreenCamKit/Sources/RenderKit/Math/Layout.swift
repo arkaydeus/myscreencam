@@ -120,31 +120,88 @@ public struct CanvasLayout: Sendable, Equatable {
 }
 
 /// Webcam overlay geometry.
+///
+/// The camera image is first shown at its *display* size: its pixel height, with the width set by
+/// ``WebcamSettings/sourceAspect`` (the recorded width when that's nil). `aspect` then takes a centred crop of
+/// that. Crop rects stay in camera pixels, so drawing a crop into the overlay frame stretches it back to shape.
 public enum WebcamLayout {
-    /// The overlay rect in canvas pixels (y down). `origin` and `width` are fractions of the canvas; the height
-    /// follows the camera's aspect (`.wide`) or equals the width (`.square`).
-    public static func frame(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> CGRect {
-        let w = max(settings.width, 0) * canvasSize.width
-        let aspect: Double
-        switch settings.aspect {
-        case .wide: aspect = cameraSize.height > 0 ? cameraSize.width / cameraSize.height : 16.0 / 9.0
-        case .square: aspect = 1
-        }
-        return CGRect(
-            x: settings.origin.x * canvasSize.width, y: settings.origin.y * canvasSize.height, width: w,
-            height: w / aspect)
+    /// The camera image's display size: `cameraSize` with its width rescaled to `sourceAspect`.
+    public static func displaySize(cameraSize: CGSize, sourceAspect: Double?) -> CGSize {
+        guard let ratio = sourceAspect, ratio.isFinite, ratio > 0, cameraSize.height > 0 else { return cameraSize }
+        return CGSize(width: cameraSize.height * ratio, height: cameraSize.height)
     }
 
-    /// The part of the camera image shown (camera pixels, y down): all of it, or a centred square.
-    public static func cropRect(for aspect: WebcamSettings.Aspect, cameraSize: CGSize) -> CGRect {
-        switch aspect {
-        case .wide:
-            return CGRect(origin: .zero, size: cameraSize)
-        case .square:
-            let side = min(cameraSize.width, cameraSize.height)
-            return CGRect(
-                x: (cameraSize.width - side) / 2, y: (cameraSize.height - side) / 2, width: side, height: side)
+    /// Width ÷ height of the overlay: the `aspect`'s ratio, or the corrected camera's for `.wide`.
+    public static func aspectRatio(for settings: WebcamSettings, cameraSize: CGSize) -> Double {
+        if let ratio = settings.aspect.ratio { return ratio }
+        let display = displaySize(cameraSize: cameraSize, sourceAspect: settings.sourceAspect)
+        return display.width > 0 && display.height > 0 ? display.width / display.height : 16.0 / 9.0
+    }
+
+    /// The overlay rect in canvas pixels (y down). `origin` and `width` are fractions of the canvas; the height
+    /// follows ``aspectRatio(for:cameraSize:)``. An overlay taller than the canvas (a wide overlay with a tall
+    /// aspect) shrinks, keeping its aspect, to the canvas height (see ``maxWidth(for:cameraSize:canvasSize:)``).
+    public static func frame(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> CGRect {
+        let ratio = aspectRatio(for: settings, cameraSize: cameraSize)
+        var w = max(settings.width, 0) * canvasSize.width
+        var h = w / ratio
+        if canvasSize.height > 0, h > canvasSize.height {
+            h = canvasSize.height
+            w = h * ratio
         }
+        return CGRect(
+            x: settings.origin.x * canvasSize.width, y: settings.origin.y * canvasSize.height, width: w, height: h)
+    }
+
+    /// The largest `width` (fraction of the canvas width) whose overlay still fits the canvas height.
+    public static func maxWidth(for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize) -> Double {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return 1 }
+        return min(1, canvasSize.height * aspectRatio(for: settings, cameraSize: cameraSize) / canvasSize.width)
+    }
+
+    /// `origin`, moved as little as possible so the overlay lies inside the canvas.
+    public static func clampedOrigin(
+        _ origin: NormPoint, for settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize
+    ) -> NormPoint {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return origin.clamped }
+        let size = frame(for: settings, cameraSize: cameraSize, canvasSize: canvasSize).size
+        let w = size.width / canvasSize.width
+        let h = size.height / canvasSize.height
+        return NormPoint(x: min(max(origin.x, 0), max(0, 1 - w)), y: min(max(origin.y, 0), max(0, 1 - h)))
+    }
+
+    /// `settings` after `change` (a new size, aspect or camera correction), keeping the overlay's centre: the width
+    /// is limited to what fits the canvas height, and the overlay is moved back inside the canvas if needed.
+    public static func reshaped(
+        _ settings: WebcamSettings, cameraSize: CGSize, canvasSize: CGSize, _ change: (inout WebcamSettings) -> Void
+    ) -> WebcamSettings {
+        var next = settings
+        change(&next)
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return next }
+        let old = frame(for: settings, cameraSize: cameraSize, canvasSize: canvasSize)
+        next.width = min(next.width, maxWidth(for: next, cameraSize: cameraSize, canvasSize: canvasSize))
+        let size = frame(for: next, cameraSize: cameraSize, canvasSize: canvasSize).size
+        let centred = NormPoint(
+            x: (old.midX - size.width / 2) / canvasSize.width, y: (old.midY - size.height / 2) / canvasSize.height)
+        next.origin = clampedOrigin(centred, for: next, cameraSize: cameraSize, canvasSize: canvasSize)
+        return next
+    }
+
+    /// The part of the camera image shown (camera pixels, y down): the largest centred rect with the overlay's
+    /// aspect ratio in display space (all of it for `.wide`).
+    public static func cropRect(for settings: WebcamSettings, cameraSize: CGSize) -> CGRect {
+        let display = displaySize(cameraSize: cameraSize, sourceAspect: settings.sourceAspect)
+        guard settings.aspect != .wide, display.width > 0, display.height > 0 else {
+            return CGRect(origin: .zero, size: cameraSize)
+        }
+        let target = aspectRatio(for: settings, cameraSize: cameraSize)
+        var w = display.width
+        var h = display.height
+        if w / h > target { w = h * target } else { h = w / target }
+        let pixelsPerUnit = cameraSize.width / display.width
+        return CGRect(
+            x: (display.width - w) / 2 * pixelsPerUnit, y: (display.height - h) / 2, width: w * pixelsPerUnit,
+            height: h)
     }
 
     /// Corner radius in canvas pixels: `cornerRadius × shorter side` (0.5 = circle or pill).

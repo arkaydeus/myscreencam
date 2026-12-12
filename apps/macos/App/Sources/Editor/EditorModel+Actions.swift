@@ -244,6 +244,20 @@ extension EditorModel {
         return canvas.height > 0 ? frame.height / canvas.height : 0
     }
 
+    /// The overlay width as drawn, as a fraction of the canvas width (less than `width` when the overlay would
+    /// otherwise be taller than the canvas).
+    func webcamWidthFraction(for settings: WebcamSettings) -> Double {
+        let canvas = renderer.layout.canvasSize
+        let frame = WebcamLayout.frame(for: settings, cameraSize: cameraSize, canvasSize: canvas)
+        return canvas.width > 0 ? frame.width / canvas.width : 0
+    }
+
+    /// `origin`, moved as little as possible so the webcam stays inside the frame.
+    func clampedWebcamOrigin(_ origin: NormPoint) -> NormPoint {
+        WebcamLayout.clampedOrigin(
+            origin, for: edit.webcam, cameraSize: cameraSize, canvasSize: renderer.layout.canvasSize)
+    }
+
     enum WebcamCorner: String, CaseIterable, Identifiable {
         case topLeft, topRight, center, bottomLeft, bottomRight
         var id: Self { self }
@@ -272,7 +286,7 @@ extension EditorModel {
     /// Moves the webcam to a preset position (3% margin).
     func placeWebcam(_ corner: WebcamCorner) {
         let margin = 0.03
-        let w = edit.webcam.width
+        let w = webcamWidthFraction(for: edit.webcam)
         let h = webcamHeightFraction(for: edit.webcam)
         let marginY = margin * renderer.layout.canvasSize.width / max(renderer.layout.canvasSize.height, 1)
         let origin: NormPoint =
@@ -283,19 +297,22 @@ extension EditorModel {
             case .bottomLeft: NormPoint(x: margin, y: 1 - h - marginY)
             case .bottomRight: NormPoint(x: 1 - w - margin, y: 1 - h - marginY)
             }
-        update("Move Webcam") { $0.webcam.origin = origin.clamped }
+        update("Move Webcam") { $0.webcam.origin = clampedWebcamOrigin(origin) }
     }
 
     /// Resizes the webcam keeping its centre (size presets).
     func setWebcamWidth(_ width: Double) {
-        var webcam = edit.webcam
-        let oldH = webcamHeightFraction(for: webcam)
-        let cx = webcam.origin.x + webcam.width / 2
-        let cy = webcam.origin.y + oldH / 2
-        webcam.width = width
-        let newH = webcamHeightFraction(for: webcam)
-        webcam.origin = NormPoint(
-            x: min(max(cx - width / 2, 0), max(0, 1 - width)), y: min(max(cy - newH / 2, 0), max(0, 1 - newH)))
-        update("Resize Webcam") { $0.webcam = webcam }
+        reshapeWebcam("Resize Webcam") { $0.width = width }
+    }
+
+    /// Changes the webcam's size or shape keeping its centre, and keeps it inside the frame (narrowing it if the
+    /// new shape would be taller than the frame). See ``WebcamLayout/reshaped(_:cameraSize:canvasSize:_:)``.
+    func reshapeWebcam(
+        _ action: String, coalesce: AnyHashable? = nil, _ change: (inout WebcamSettings) -> Void
+    ) {
+        let webcam = WebcamLayout.reshaped(
+            edit.webcam, cameraSize: cameraSize, canvasSize: renderer.layout.canvasSize, change)
+        guard webcam != edit.webcam else { return }
+        update(action, coalesce: coalesce) { $0.webcam = webcam }
     }
 }

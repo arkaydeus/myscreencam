@@ -66,6 +66,46 @@ struct WriterTests {
         #expect(try Data(contentsOf: events.url).isEmpty)
     }
 
+    /// A camera that delivers 4:3 frames while `meta.json` says 16:9 (a macOS capture session can change the
+    /// device's format when it starts) must not come out stretched: the writer fills and crops instead.
+    @Test(arguments: [VideoCodec.hevc, .proRes422Proxy])
+    func mismatchedCameraFramesAreCroppedNotStretched(codec: VideoCodec) async throws {
+        let root = try TestPackages.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = try TestPackages.configuration(
+            in: root, width: 320, height: 180, codec: codec,
+            webcam: WebcamStreamInfo(deviceID: "test", name: "Test", pixelWidth: 640, pixelHeight: 360, frameRate: 30))
+        let pipeline = try RecordingPipeline(configuration: configuration) { kind, message in
+            Issue.record("\(kind) failed: \(message)")
+        }
+        let screen = try SyntheticVideo(width: 320, height: 180)
+        let camera = try SyntheticVideo(width: 480, height: 360, squareSide: 200)
+        let t0 = HostClock.now()
+        for index in 0..<6 {
+            let time = t0 + Double(index) / 30
+            pipeline.appendScreen(try screen.frame(at: time))
+            pipeline.append(try camera.frame(at: time + 0.001), to: .webcam)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        pipeline.stopClock(atHostTime: t0 + 0.25)
+        _ = try await pipeline.finish(cursorIndex: nil)
+
+        let asset = AVURLAsset(url: configuration.package.url(for: .webcam))
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        #expect(try await track.load(.naturalSize) == CGSize(width: 640, height: 360))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
+        let image = try await generator.image(at: .zero).image
+        let bitmap = try #require(LumaBitmap(image))
+        // Scaled by 360/360 = 1 vertically and 640/480 ≈ 1.33 horizontally would be a stretch; filling scales
+        // both by 1.33 (the square becomes ≈ 267 px) and crops the top and bottom.
+        let width = bitmap.brightRun(row: 180)
+        let height = bitmap.brightRun(column: 320)
+        #expect(abs(Double(width) / Double(height) - 1) < 0.05, "square came out \(width)×\(height)")
+        #expect(abs(width - 267) <= 6)
+    }
+
     /// Irregular (VFR) screen frame times in seconds after the first frame, with a pause from 1.1 to 1.6.
     static let frameTimes = [0, 0.016, 0.033, 0.2, 0.21, 0.5, 1.0, 1.2, 1.3, 1.7, 2.0]
     static let pauseStart = 1.1
@@ -237,4 +277,36 @@ struct WriterTests {
         let duration = try await AVURLAsset(url: configuration.package.url(for: .screen)).load(.duration).seconds
         #expect(abs(duration - 0.5) < 0.02)
     }
+}
+
+/// An 8-bit grey copy of a decoded frame, for measuring shapes.
+struct LumaBitmap {
+    let width: Int
+    let height: Int
+    let pixels: [UInt8]
+
+    init?(_ image: CGImage) {
+        let width = image.width
+        let height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard
+                let context = CGContext(
+                    data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return nil }
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
+
+    /// Bright pixels along a row (y down).
+    func brightRun(row: Int) -> Int { (0..<width).filter { pixels[row * width + $0] > 128 }.count }
+
+    /// Bright pixels down a column.
+    func brightRun(column: Int) -> Int { (0..<height).filter { pixels[$0 * width + column] > 128 }.count }
 }
