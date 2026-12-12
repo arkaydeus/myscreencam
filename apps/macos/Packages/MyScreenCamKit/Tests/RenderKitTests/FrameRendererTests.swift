@@ -68,29 +68,27 @@ struct FrameRendererTests {
         let layout = CanvasLayout.make(
             sourceSize: CGSize(width: 640, height: 360), crop: edit.crop, background: edit.background,
             sizing: .scale(scale))
-        let resources = ProjectResources(project: project)
-        if let webcam, let personMask {
-            // Seed a deterministic segmentation result, then use the real buffer cache, scaling, placement and blend.
-            #expect(webcam.pixelBuffer != nil)
-            _ = resources.personMasks.mask(for: webcam) { _ in personMask }
-        }
-        let snapshot = RenderSnapshot(
-            edit: edit, timeline: EditTimeline(segments: edit.segments), layout: layout,
-            trackIDs: CompositionTrackIDs(screen: 1, webcam: 2), resources: resources)
+        if let webcam, personMask != nil { #expect(webcam.pixelBuffer != nil) }
         let screen =
             suppliedScreen
             ?? CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(
                 to: CGRect(x: 0, y: 0, width: 640, height: 360))
-        let image = FrameRenderer.compose(
-            screen: screen, webcam: webcam, snapshot: snapshot, sourceTime: 0, canvasSize: layout.canvasSize)
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(
-            nil, Int(layout.canvasSize.width), Int(layout.canvasSize.height), kCVPixelFormatType_32BGRA,
-            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
-            &buffer)
-        let output = try #require(buffer)
-        try RenderContext.render(image, into: output)
-        return Bitmap(pixelBuffer: output)
+        // Segmenting, rasterizing and rendering all block on the shared context: see `offCooperativePool`.
+        let image = try await offCooperativePool {
+            let resources = ProjectResources(project: project)
+            if let webcam, let personMask {
+                // Seed a deterministic segmentation result, then use the real buffer cache, scaling, placement and
+                // blend.
+                _ = resources.personMasks.mask(for: webcam) { _ in personMask }
+            }
+            let snapshot = RenderSnapshot(
+                edit: edit, timeline: EditTimeline(segments: edit.segments), layout: layout,
+                trackIDs: CompositionTrackIDs(screen: 1, webcam: 2), resources: resources)
+            return FrameRenderer.compose(
+                screen: screen, webcam: webcam, snapshot: snapshot, sourceTime: 0, canvasSize: layout.canvasSize)
+        }
+        return try await renderedBitmap(
+            image, width: Int(layout.canvasSize.width), height: Int(layout.canvasSize.height))
     }
 
     /// 160×90 camera: left half red, right half green (Core Image space, y up).
@@ -125,9 +123,10 @@ struct FrameRendererTests {
         return edit
     }
 
-    private func saveImage(_ image: CIImage, to url: URL) throws {
+    private func saveImage(_ image: CIImage, to url: URL) async throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let cg = try #require(RenderContext.shared.createCGImage(image, from: image.extent))
+        let cg = try #require(
+            try await offCooperativePool { RenderContext.shared.createCGImage(image, from: image.extent) })
         let destination = try #require(
             CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, cg, nil)
@@ -212,7 +211,7 @@ struct FrameRendererTests {
             to: CGRect(x: 0, y: 0, width: 80, height: 45))
         let yellow = CIImage(color: CIColor(red: 1, green: 1, blue: 0)).cropped(
             to: CGRect(x: 80, y: 0, width: 80, height: 45))
-        try saveImage(top.composited(over: bottom.composited(over: yellow)), to: package.url(path))
+        try await saveImage(top.composited(over: bottom.composited(over: yellow)), to: package.url(path))
         edit.webcam.cornerRadius = 0.3
         edit.webcam.background.fill = .image(path: path)
         let meta = try await TestMedia.project().meta
@@ -434,7 +433,8 @@ struct FrameRendererTests {
     @Test func visionMaskFromDecodedBufferIsRasterizedBeforeScalingAndBlending() async throws {
         let camera = try bufferedCamera()
         let cache = PersonMaskCache()
-        let mask = try #require(FrameRenderer.personMask(for: camera, cache: cache))
+        // Running Vision and rasterizing its output blocks on the shared context.
+        let mask = try #require(try await offCooperativePool { FrameRenderer.personMask(for: camera, cache: cache) })
         #expect(mask.extent == camera.extent)
         // A hit must retain the actual low-resolution, rasterised Vision output, not run the producer again.
         let cached = try #require(
@@ -495,26 +495,20 @@ struct FrameRendererTests {
 /// Static layers (shadows, backgrounds) are rendered once into textures; composited, they must look the same as
 /// the live filter chain.
 struct RasterizeTests {
-    private func render(_ image: CIImage) throws -> Bitmap {
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(
-            nil, 200, 120, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
-            &buffer)
-        let output = try #require(buffer)
-        try RenderContext.render(image, into: output)
-        return Bitmap(pixelBuffer: output)
+    private func render(_ image: CIImage) async throws -> Bitmap {
+        try await renderedBitmap(image, width: 200, height: 120)
     }
 
-    @Test func rasterizedShadowMatchesLiveFilters() throws {
+    @Test func rasterizedShadowMatchesLiveFilters() async throws {
         let shape = CIHelpers.roundedRect(
             CGRect(x: 50.3, y: 30.6, width: 90, height: 50), radius: 12, color: CIColor(red: 1, green: 1, blue: 1))
         let shadow = CIHelpers.shadow(of: shape, sigma: 8, offsetDown: 5, opacity: 0.6)
-        let rasterized = RenderContext.rasterize(shadow)
+        let rasterized = try await offCooperativePool { RenderContext.rasterize(shadow) }
         #expect(rasterized.extent == shadow.extent.integral)
         let base = CIImage(color: CIColor(red: 0.9, green: 0.6, blue: 0.2)).cropped(
             to: CGRect(x: 0, y: 0, width: 200, height: 120))
-        let live = try render(shadow.composited(over: base))
-        let cached = try render(rasterized.composited(over: base))
+        let live = try await render(shadow.composited(over: base))
+        let cached = try await render(rasterized.composited(over: base))
         var worst = 0
         for y in stride(from: 0, to: 120, by: 3) {
             for x in stride(from: 0, to: 200, by: 3) {
